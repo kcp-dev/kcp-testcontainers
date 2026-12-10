@@ -107,6 +107,7 @@ const (
 	rootShardKubeconfigPath                   = pkiDir + "/root-shard.kubeconfig"
 	rootKubeconfigPath                        = pkiDir + "/root.kubeconfig"
 	shardsKubeconfigPath                      = pkiDir + "/shards.kubeconfig"
+	peersKubeconfigPath                       = pkiDir + "/peers.kubeconfig"
 	logicalClusterAdminKubeconfigPath         = pkiDir + "/logical-cluster-admin.kubeconfig"
 	externalLogicalClusterAdminKubeconfigPath = pkiDir + "/external-logical-cluster-admin.kubeconfig"
 
@@ -125,6 +126,11 @@ type sharded struct {
 
 	// shardAdmin is the system:masters client certificate for direct shard access.
 	shardAdmin keyPair
+
+	// peerDiscovery is whether the front-proxy of the image discovers
+	// shards through its peers (kcp 0.34+) instead of the root shard.
+	// It is set by [sharded.probeFrontProxy] before the front-proxy is started.
+	peerDiscovery bool
 
 	// host is the address under which the Docker daemon publishes
 	// container ports; it is a SAN of every serving certificate so
@@ -314,11 +320,56 @@ func (s *sharded) startComponents(ctx context.Context) error {
 		return err
 	}
 
+	if err := s.probeFrontProxy(ctx); err != nil {
+		return err
+	}
+
 	s.frontProxy, err = s.startContainer(ctx, AliasFrontProxy, s.frontProxyRequest, s.withNetwork(AliasFrontProxy))
 	if err != nil {
 		return err
 	}
 
+	return nil
+}
+
+// flagShardPeerKubeconfig is the front-proxy flag introduced in kcp 0.34.
+// It is required there, where --root-kubeconfig is ignored, and rejected
+// as unknown by older releases.
+const flagShardPeerKubeconfig = "--shard-peer-kubeconfig"
+
+// probeFrontProxy runs kcp-front-proxy --help in a one-off container and
+// records in peerDiscovery whether the image takes --shard-peer-kubeconfig.
+//
+// kcp-testcontainers supports a few kcp releases and the image tag does not
+// reliably tell the version, so the proxy itself is asked.
+func (s *sharded) probeFrontProxy(ctx context.Context) error {
+	ctr, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:      s.opts.Image,
+			Entrypoint: []string{"/kcp-front-proxy"},
+			Cmd:        []string{"--help"},
+			WaitingFor: tcwait.ForExit(),
+		},
+		Started: true,
+	})
+	if ctr != nil {
+		defer func() { _ = testcontainers.TerminateContainer(ctr) }()
+	}
+	if err != nil {
+		return fmt.Errorf("probing %s flags: %w", AliasFrontProxy, err)
+	}
+
+	logs, err := ctr.Logs(ctx)
+	if err != nil {
+		return fmt.Errorf("reading %s --help: %w", AliasFrontProxy, err)
+	}
+	defer logs.Close()
+	help, err := io.ReadAll(logs)
+	if err != nil {
+		return fmt.Errorf("reading %s --help: %w", AliasFrontProxy, err)
+	}
+
+	s.peerDiscovery = bytes.Contains(help, []byte(flagShardPeerKubeconfig))
 	return nil
 }
 
@@ -645,21 +696,47 @@ func (s *sharded) frontProxyRequest() (*testcontainers.GenericContainerRequest, 
 		return nil, err
 	}
 
-	rootKubeconfig, err := kubeconfigBytes(inNetworkURL(ShardA, portShard), s.pki.caPEM, shardAdmin)
-	if err != nil {
-		return nil, err
-	}
-
 	shardsKubeconfig, err := kubeconfigBytes("", s.pki.caPEM, shardAdmin)
 	if err != nil {
 		return nil, err
 	}
 
+	// The front-proxy learns about the shards either from the root shard
+	// (before kcp 0.34) or from the Admin workspace of its peers (kcp 0.34+),
+	// where the given shards are only the seeds of the discovery.
+	var discovery []string
+	var discoveryFiles []testcontainers.ContainerFile
+	if s.peerDiscovery {
+		peersKubeconfig, err := peersKubeconfigBytes(map[string]string{
+			ShardA: inNetworkURL(ShardA, portShard),
+			ShardB: inNetworkURL(ShardB, portShard),
+		}, s.pki.caPEM, shardAdmin)
+		if err != nil {
+			return nil, err
+		}
+		discovery = []string{flagShardPeerKubeconfig + "=" + peersKubeconfigPath}
+		discoveryFiles = []testcontainers.ContainerFile{file(peersKubeconfigPath, peersKubeconfig)}
+	} else {
+		rootKubeconfig, err := kubeconfigBytes(inNetworkURL(ShardA, portShard), s.pki.caPEM, shardAdmin)
+		if err != nil {
+			return nil, err
+		}
+		discovery = []string{"--root-kubeconfig=" + rootKubeconfigPath}
+		discoveryFiles = []testcontainers.ContainerFile{file(rootKubeconfigPath, rootKubeconfig)}
+	}
+
+	// /services/admin is the Admin workspace (kcp 0.34+), served by every
+	// shard; the mapping is harmless on older releases.
 	mapping := fmt.Sprintf(`- path: /clusters/
-  backend: %s
-  backend_server_ca: %s
-  proxy_client_cert: %s
-  proxy_client_key: %s
+  backend: %[1]s
+  backend_server_ca: %[2]s
+  proxy_client_cert: %[3]s
+  proxy_client_key: %[4]s
+- path: /services/admin
+  backend: %[1]s
+  backend_server_ca: %[2]s
+  proxy_client_cert: %[3]s
+  proxy_client_key: %[4]s
 `, inNetworkURL(ShardA, portShard), caPath, requestHeaderClientCertPath, requestHeaderClientKeyPath)
 
 	req := &testcontainers.GenericContainerRequest{
@@ -670,7 +747,6 @@ func (s *sharded) frontProxyRequest() (*testcontainers.GenericContainerRequest, 
 				"--root-directory=" + rootDirectory,
 				"--secure-port=" + portFrontProxy,
 				"--mapping-file=" + mappingPath,
-				"--root-kubeconfig=" + rootKubeconfigPath, // TODO(ntnn): deprecated, keep for backwards compat
 				"--shards-kubeconfig=" + shardsKubeconfigPath,
 				"--client-ca-file=" + caPath,
 				"--tls-cert-file=" + servingCertPath,
@@ -686,7 +762,6 @@ func (s *sharded) frontProxyRequest() (*testcontainers.GenericContainerRequest, 
 				file(adminKeyPath, admin.key),
 				file(shardAdminCertPath, shardAdmin.cert),
 				file(shardAdminKeyPath, shardAdmin.key),
-				file(rootKubeconfigPath, rootKubeconfig),
 				file(shardsKubeconfigPath, shardsKubeconfig),
 				file(mappingPath, []byte(mapping)),
 			},
@@ -695,7 +770,9 @@ func (s *sharded) frontProxyRequest() (*testcontainers.GenericContainerRequest, 
 		},
 	}
 
+	req.ContainerRequest.Cmd = append(req.ContainerRequest.Cmd, discovery...)
 	req.ContainerRequest.Cmd = append(req.ContainerRequest.Cmd, s.featureGateArgs()...)
+	req.ContainerRequest.Files = append(req.ContainerRequest.Files, discoveryFiles...)
 
 	return req, nil
 }

@@ -18,6 +18,8 @@ package kcptc
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -185,6 +187,42 @@ func kubeconfigBytes(server string, caPEM []byte, client keyPair) ([]byte, error
 	raw, err := clientcmd.Write(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("serializing kubeconfig for %q: %w", server, err)
+	}
+	return raw, nil
+}
+
+// peersKubeconfigBytes builds a kubeconfig whose named clusters are the
+// given servers, as the front-proxy's --shard-peer-kubeconfig expects.
+// The current context points at the first cluster by name.
+func peersKubeconfigBytes(servers map[string]string, caPEM []byte, client keyPair) ([]byte, error) {
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("peers kubeconfig needs at least one server")
+	}
+	cfg := clientcmdapi.Config{
+		Clusters: make(map[string]*clientcmdapi.Cluster, len(servers)),
+		AuthInfos: map[string]*clientcmdapi.AuthInfo{
+			"user": {
+				ClientCertificateData: client.cert,
+				ClientKeyData:         client.key,
+			},
+		},
+		Contexts: map[string]*clientcmdapi.Context{
+			"peers": {
+				Cluster:  slices.Min(slices.Collect(maps.Keys(servers))),
+				AuthInfo: "user",
+			},
+		},
+		CurrentContext: "peers",
+	}
+	for name, server := range servers {
+		cfg.Clusters[name] = &clientcmdapi.Cluster{
+			Server:                   server,
+			CertificateAuthorityData: caPEM,
+		}
+	}
+	raw, err := clientcmd.Write(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("serializing peers kubeconfig: %w", err)
 	}
 	return raw, nil
 }

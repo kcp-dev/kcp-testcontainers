@@ -29,6 +29,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
+
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 func TestNewSharded(t *testing.T) {
@@ -97,14 +99,51 @@ func TestSharded_requests(t *testing.T) {
 
 		assert.Equal(t, []string{"/kcp-front-proxy"}, req.Entrypoint)
 		assert.Contains(t, req.Cmd, "--mapping-file="+mappingPath)
-		assert.Contains(t, req.Cmd, "--root-kubeconfig="+rootKubeconfigPath)
 		assert.Contains(t, req.Cmd, "--shards-kubeconfig="+shardsKubeconfigPath)
 		assert.Equal(t, []string{portFrontProxy + "/tcp"}, req.ExposedPorts)
 		assert.Subset(t, filePaths(req), []string{
-			mappingPath, rootKubeconfigPath, shardsKubeconfigPath,
+			mappingPath, shardsKubeconfigPath,
 			requestHeaderClientCertPath, requestHeaderClientKeyPath,
 			adminCertPath, adminKeyPath, shardAdminCertPath, shardAdminKeyPath,
 		})
+		assert.Contains(t, string(fileContents(t, req)[mappingPath]), "path: /services/admin")
+	})
+
+	t.Run("frontProxyRequest discovers shards through the root shard", func(t *testing.T) {
+		t.Parallel()
+
+		req, err := s.frontProxyRequest()
+		require.NoError(t, err)
+
+		assert.Contains(t, req.Cmd, "--root-kubeconfig="+rootKubeconfigPath)
+		assert.Contains(t, filePaths(req), rootKubeconfigPath)
+		for _, arg := range req.Cmd {
+			assert.NotContains(t, arg, flagShardPeerKubeconfig, "rejected as unknown before kcp 0.34")
+		}
+		assert.NotContains(t, filePaths(req), peersKubeconfigPath)
+	})
+
+	t.Run("frontProxyRequest discovers shards through peers", func(t *testing.T) {
+		t.Parallel()
+
+		peers, err := newSharded(t.Name(), &Options{})
+		require.NoError(t, err)
+		peers.peerDiscovery = true
+
+		req, err := peers.frontProxyRequest()
+		require.NoError(t, err)
+
+		assert.Contains(t, req.Cmd, flagShardPeerKubeconfig+"="+peersKubeconfigPath)
+		assert.Contains(t, filePaths(req), peersKubeconfigPath)
+		for _, arg := range req.Cmd {
+			assert.NotContains(t, arg, "--root-kubeconfig", "ignored since kcp 0.34")
+		}
+		assert.NotContains(t, filePaths(req), rootKubeconfigPath)
+
+		cfg, err := clientcmd.Load(fileContents(t, req)[peersKubeconfigPath])
+		require.NoError(t, err)
+		assert.Equal(t, "https://"+ShardA+":"+portShard, cfg.Clusters[ShardA].Server)
+		assert.Equal(t, "https://"+ShardB+":"+portShard, cfg.Clusters[ShardB].Server)
 	})
 }
 

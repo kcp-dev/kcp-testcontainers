@@ -254,21 +254,39 @@ func (in *Instance) createChildWorkspace(ctx context.Context, parent logicalclus
 	for _, opt := range opts {
 		opt(ws)
 	}
-	if err := cl.Create(ctx, ws); err != nil && !apierrors.IsAlreadyExists(err) {
-		return "", fmt.Errorf("creating workspace: %w", err)
+
+	// The workspace type may have been created a moment ago and admission
+	// may not know it yet, so retry the create.
+	var lastErr error
+	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true,
+		func(ctx context.Context) (bool, error) {
+			candidate := ws.DeepCopy()
+			lastErr = cl.Create(ctx, candidate)
+			if lastErr == nil {
+				ws = candidate
+				return true, nil
+			}
+			return apierrors.IsAlreadyExists(lastErr), nil
+		},
+	); err != nil {
+		return "", fmt.Errorf("creating workspace: %w (last error: %w)", err, lastErr)
 	}
 
-	// wait until the phase is ready
+	// wait until the phase is ready; a failed get is retried
 	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true,
 		func(ctx context.Context) (bool, error) {
 			current := &tenancyv1alpha1.Workspace{}
-			if err := cl.Get(ctx, client.ObjectKey{Name: ws.Name}, current); err != nil {
-				return false, fmt.Errorf("getting workspace: %w", err)
+			if lastErr = cl.Get(ctx, client.ObjectKey{Name: ws.Name}, current); lastErr != nil {
+				return false, nil //nolint:nilerr // a transient error is retried, the last one is reported on timeout
 			}
-			return current.Status.Phase == corev1alpha1.LogicalClusterPhaseReady, nil
+			if current.Status.Phase != corev1alpha1.LogicalClusterPhaseReady {
+				lastErr = fmt.Errorf("phase is %q", current.Status.Phase)
+				return false, nil
+			}
+			return true, nil
 		},
 	); err != nil {
-		return "", fmt.Errorf("waiting for workspace %q to become ready: %w", ws.Name, err)
+		return "", fmt.Errorf("waiting for workspace %q to become ready: %w (last error: %w)", ws.Name, err, lastErr)
 	}
 
 	if !reachable {
@@ -281,7 +299,6 @@ func (in *Instance) createChildWorkspace(ctx context.Context, parent logicalclus
 	if err != nil {
 		return "", err
 	}
-	var lastErr error
 	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, time.Minute, true,
 		func(ctx context.Context) (bool, error) {
 			lastErr = wscl.Get(ctx, client.ObjectKey{Name: corev1alpha1.LogicalClusterName}, &corev1alpha1.LogicalCluster{})
