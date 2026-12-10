@@ -7,9 +7,9 @@ tool github.com/ntnn/mdextract
 require (
 	github.com/containerd/errdefs v1.0.0
 	github.com/google/uuid v1.6.0
-	github.com/kcp-dev/apimachinery/v2 v2.33.6
+	github.com/kcp-dev/apimachinery/v2 v2.34.1
 	github.com/kcp-dev/logicalcluster/v3 v3.0.5
-	github.com/kcp-dev/sdk v0.33.6
+	github.com/kcp-dev/sdk v0.34.1
 	github.com/moby/moby/api v1.56.1
 	github.com/moby/moby/client v0.6.2
 	github.com/stretchr/testify v1.12.1

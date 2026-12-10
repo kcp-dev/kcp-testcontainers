@@ -79,6 +79,32 @@ func TestPKI(t *testing.T) {
 		assert.Equal(t, p.caPEM, cluster.CertificateAuthorityData)
 		assert.Contains(t, cfg.Contexts, "shard-base")
 	})
+
+	t.Run("peersKubeconfigBytes names a cluster per server", func(t *testing.T) {
+		t.Parallel()
+
+		kp, err := p.clientCert("shard-admin", groupSystemMasters)
+		require.NoError(t, err)
+		raw, err := peersKubeconfigBytes(map[string]string{
+			"root":    "https://root:6444",
+			"shard-b": "https://shard-b:6444",
+		}, p.caPEM, kp)
+		require.NoError(t, err)
+
+		cfg, err := clientcmd.Load(raw)
+		require.NoError(t, err)
+		require.Len(t, cfg.Clusters, 2)
+		assert.Equal(t, "https://root:6444", cfg.Clusters["root"].Server)
+		assert.Equal(t, "https://shard-b:6444", cfg.Clusters["shard-b"].Server)
+		assert.Equal(t, p.caPEM, cfg.Clusters["shard-b"].CertificateAuthorityData)
+		current := cfg.Contexts[cfg.CurrentContext]
+		require.NotNil(t, current)
+		assert.Equal(t, "root", current.Cluster, "current context points at the first cluster by name")
+		assert.Equal(t, kp.cert, cfg.AuthInfos[current.AuthInfo].ClientCertificateData)
+
+		_, err = peersKubeconfigBytes(nil, p.caPEM, kp)
+		assert.Error(t, err, "no servers is an error")
+	})
 }
 
 // verify checks kp is a consistent key pair chaining to pool

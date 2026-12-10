@@ -85,6 +85,28 @@ presubmits:
           securityContext:
             privileged: true
 
+  - name: pull-testcontainers-test-e2e-0.33
+    always_run: true
+    decorate: true
+    clone_uri: "https://github.com/kcp-dev/kcp-testcontainers"
+    labels:
+      preset-goproxy: "true"
+    spec:
+      containers:
+        - image: ghcr.io/kcp-dev/infra/build:1.26.10-1
+          command:
+            - hack/ci-e2e-tests.bash
+          env:
+            - name: KCP_VERSION
+              value: release-0.33
+          resources:
+            requests:
+              memory: 1Gi
+              cpu: 1
+          # docker-in-docker needs privileged mode
+          securityContext:
+            privileged: true
+
   - name: pull-testcontainers-test-e2e-0.32
     always_run: true
     decorate: true

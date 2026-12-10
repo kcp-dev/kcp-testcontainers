@@ -24,7 +24,7 @@ import (
 
 const (
 	// DefaultVersion is the default kcp version deployed by kcp-testcontainers.
-	DefaultVersion = "v0.33.6"
+	DefaultVersion = "v0.34.1"
 	// DefaultImage is the default image deployed by kcp-testcontainers.
 	DefaultImage = "ghcr.io/kcp-dev/kcp"
 	// DefaultTag is the default image tag deployed by kcp-testcontainers.
